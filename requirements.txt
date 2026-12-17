@@ -1,0 +1,16 @@
+pandas
+openpyxl
+PyMuPDF
+python-docx
+beautifulsoup4
+html2text
+python-dotenv
+PyYAML
+pytesseract
+pillow
+pandas
+lxml
+html5lib
+requests
+python-magic
+geopy
