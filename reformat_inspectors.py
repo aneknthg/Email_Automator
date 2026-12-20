@@ -1,4 +1,3 @@
-
 import pandas as pd
 import re
 import logging
@@ -11,8 +10,9 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 
-INPUT_FILE = BASE_DIR / "data" / "inspectors.xlsx"
-OUTPUT_FILE = BASE_DIR / "data" / "inspectors_updated.xlsx"
+INPUT_FILE = BASE_DIR / "data" / "inspectors_merged.csv"
+OUTPUT_FILE = BASE_DIR / "data" / "inspectors_reformatted.csv"
+
 
 # --------------------------------------------------
 # LOGGING
@@ -22,6 +22,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
+
 
 # --------------------------------------------------
 # US STATE ABBREVIATIONS
@@ -70,6 +71,7 @@ IGNORED_WORDS = {
     "CANADA"
 }
 
+
 # --------------------------------------------------
 # 1. CLEAN STATE COLUMN
 # --------------------------------------------------
@@ -97,6 +99,7 @@ def clean_state(state):
 # 2. EXTRACT PIN CODE
 # --------------------------------------------------
 
+
 def extract_pincode(address):
 
     if pd.isna(address):
@@ -115,11 +118,10 @@ def extract_pincode(address):
         )
     )
 
-    # Search from right to left
     for match in reversed(matches):
 
-        # Ignore if it is the final term
-        if not address[match.end():].strip():
+        # Ignore numbers appearing at the beginning
+        if not address[:match.start()].strip():
             continue
 
         return match.group()
@@ -130,7 +132,6 @@ def extract_pincode(address):
 # --------------------------------------------------
 # 3. EXTRACT CITY
 # --------------------------------------------------
-
 
 def extract_city(address):
 
@@ -199,8 +200,9 @@ def extract_city(address):
 
     return None
 
+
 # --------------------------------------------------
-# 4. PROCESS ALL WORKSHEETS
+# 4. PROCESS CSV
 # --------------------------------------------------
 
 def process_inspectors():
@@ -210,116 +212,89 @@ def process_inspectors():
         if not INPUT_FILE.exists():
             raise FileNotFoundError(INPUT_FILE)
 
-        sheets = pd.read_excel(
+        # Read CSV
+        df = pd.read_csv(
             INPUT_FILE,
-            sheet_name=None,
-            dtype={"Address": str}
+            dtype=str
         )
 
-        processed_sheets = {}
-
-        for sheet_name, df in sheets.items():
-
-            logging.info(
-                f"Processing worksheet: {sheet_name}"
-            )
-
-            # --------------------------------------
-            # CLEAN STATE FIRST
-            # --------------------------------------
-
-            if "State" in df.columns:
-
-                df["State"] = df["State"].apply(
-                    clean_state
-                )
-
-            else:
-
-                logging.warning(
-                    f"State column missing in {sheet_name}"
-                )
-
-                df["State"] = None
-
-            # --------------------------------------
-            # EXTRACT PIN CODE
-            # --------------------------------------
-
-            if "Address" in df.columns:
-
-                df["pincode"] = df["Address"].apply(
-                    extract_pincode
-                )
-
-                # ----------------------------------
-                # EXTRACT CITY AND COMBINE WITH STATE
-                # ----------------------------------
-
-                df["City, State"] = df.apply(
-                    lambda row: (
-                        f"{city}, {row['State']}"
-                        if (city := extract_city(row["Address"]))
-                        and pd.notna(row["State"])
-                        else city if city else None
-                    ),
-                    axis=1
-                )
-
-            else:
-
-                logging.warning(
-                    f"Address column missing in {sheet_name}"
-                )
-
-                df["pincode"] = None
-                df["City, State"] = None
-
-            # --------------------------------------
-            # SUMMARY
-            # --------------------------------------
-
-            logging.info(
-                f"{sheet_name} - Total rows: {len(df)}"
-            )
-
-            logging.info(
-                f"{sheet_name} - Missing PIN Codes: "
-                f"{df['pincode'].isna().sum()}"
-            )
-
-            logging.info(
-                f"{sheet_name} - Missing City, State: "
-                f"{df['City, State'].isna().sum()}"
-            )
-
-            logging.info(
-                f"Completed worksheet: {sheet_name}"
-            )
-
-            processed_sheets[sheet_name] = df
+        logging.info(
+            f"Processing inspector CSV: {INPUT_FILE}"
+        )
 
         # ------------------------------------------
-        # SAVE WORKBOOK
+        # CLEAN STATE
         # ------------------------------------------
 
-        with pd.ExcelWriter(
+        if "State" in df.columns:
+
+            df["State"] = df["State"].apply(
+                clean_state
+            )
+
+        else:
+
+            logging.warning("State column missing")
+
+            df["State"] = None
+
+        # ------------------------------------------
+        # EXTRACT PIN CODE AND CITY
+        # ------------------------------------------
+
+        if "Address" in df.columns:
+
+            df["pincode"] = df["Address"].apply(
+                extract_pincode
+            )
+
+            df["City"] = df["Address"].apply(
+                extract_city
+            )
+
+        else:
+
+            logging.warning("Address column missing")
+
+            df["pincode"] = None
+            df["City"] = None
+
+        # ------------------------------------------
+        # SUMMARY
+        # ------------------------------------------
+
+        logging.info(
+            f"Total rows: {len(df)}"
+        )
+
+        logging.info(
+            f"Missing PIN Codes: "
+            f"{df['pincode'].isna().sum()}"
+        )
+
+        logging.info(
+            f"Missing Cities: "
+            f"{df['City'].isna().sum()}"
+        )
+
+        logging.info(
+            f"Missing States: "
+            f"{df['State'].isna().sum()}"
+        )
+
+        # ------------------------------------------
+        # SAVE CSV
+        # ------------------------------------------
+
+        df.to_csv(
             OUTPUT_FILE,
-            engine="openpyxl"
-        ) as writer:
-
-            for sheet_name, df in processed_sheets.items():
-
-                df.to_excel(
-                    writer,
-                    sheet_name=sheet_name,
-                    index=False
-                )
+            index=False
+        )
 
         logging.info("=" * 50)
 
         logging.info(
-            "INSPECTOR WORKBOOK UPDATED SUCCESSFULLY!"
+            "INSPECTOR CSV UPDATED SUCCESSFULLY!"
         )
 
         logging.info(
@@ -337,7 +312,7 @@ def process_inspectors():
     except Exception:
 
         logging.exception(
-            "Error processing inspector workbook"
+            "Error processing inspector CSV"
         )
 
 

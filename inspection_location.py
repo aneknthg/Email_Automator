@@ -5,7 +5,7 @@ from urllib.parse import unquote_plus, urlparse
 
 import pandas as pd
 
-from geocode_inspectors import get_coordinates
+from geocoding import geocode_location
 from reformat_inspectors import (
     STATE_ABBREVIATIONS,
     clean_state,
@@ -28,14 +28,37 @@ STOP_LABELS = (
     "With regards",
 )
 
+# Explicit country names/abbreviations used to prevent non-US locations
+# from being sent to the US-only Geocodio workflow.
+NON_US_COUNTRY_PATTERNS = (
+    (r"\b(?:UK|U\.K\.|GB|GBR|UNITED KINGDOM|GREAT BRITAIN)\b", "UK"),
+    (r"\b(?:CANADA|CAN)\b", "Canada"),
+    (r"\b(?:MEXICO|MEX)\b", "Mexico"),
+    (r"\b(?:AUSTRALIA|AUS)\b", "Australia"),
+    (r"\b(?:NEW ZEALAND|NZL)\b", "New Zealand"),
+)
+
+
+def _clean(value):
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip(" ,:;\t")
+
+
+def _detect_country(text):
+    """Return a recognized non-US country, or USA when none is specified."""
+    text = unquote_plus(text or "")
+
+    for pattern, country in NON_US_COUNTRY_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return country
+
+    return "USA"
+
 
 # ---------------------------------------------------------------------------
 # Extract the Vendor Location section from the email body
 # ---------------------------------------------------------------------------
-
-def _clean(value):
-    return re.sub(r"\s+", " ", value or "").strip(" ,:;\t")
-
 
 def _extract_vendor_location_section(body):
     lines = (body or "").replace("\r", "").split("\n")
@@ -75,6 +98,8 @@ def _decode_maps_urls(text):
     decoded_addresses = []
 
     for url in MAPS_URL_RE.findall(text or ""):
+        # Remove common trailing punctuation from plain-text email URLs.
+        url = url.rstrip(").,;]")
         path = urlparse(url).path
         marker = "/maps/search/"
         if marker not in path:
@@ -94,8 +119,11 @@ def _decode_maps_urls(text):
 
 
 def _parse_address_text(text):
-    """Parse the visible vendor/company and street/city/state address text."""
+    """Parse visible vendor/company and street/city/state address text."""
     text = MAPS_URL_RE.sub("", text or "")
+    # Remove simple Markdown link wrappers while retaining their visible text.
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+
     lines = [_clean(line) for line in text.splitlines()]
     lines = [line for line in lines if line and line not in {":", "-", "|"}]
 
@@ -106,7 +134,7 @@ def _parse_address_text(text):
         "state_abbreviation": "",
         "state": "",
         "pincode": "",
-        "country": "",
+        "country": _detect_country(text),
     }
 
     # Gmail commonly renders: "Company, Street Address".
@@ -138,7 +166,7 @@ def _parse_address_text(text):
             })
             break
 
-    # Support a street-only line when the company/street comma format is absent.
+    # Support a street-only line when company/street comma format is absent.
     if not fields["street_address"]:
         for line in lines:
             if re.search(r"\d", line) and not location_pattern.match(line):
@@ -149,36 +177,38 @@ def _parse_address_text(text):
 
 
 # ---------------------------------------------------------------------------
-# Build the same fields used by reformat_inspectors.py and geocode_inspectors.py
+# Build fields accepted by the reusable Geocodio geocoding function
 # ---------------------------------------------------------------------------
 
 def _build_geocoding_record(location):
-    """Use the existing inspector reformatting helpers for inspection data."""
+    """Build the arguments for geocoding.geocode_location()."""
     full_address = location.get("full_address", "")
     street_address = location.get("street_address", "")
-    state_abbreviation = location.get("state_abbreviation", "").upper()
+    state_abbreviation = _clean(
+        location.get("state_abbreviation", "")
+    ).upper()
 
-    # Reuse the same extraction functions used to prepare inspector records.
-    pincode = extract_pincode(full_address)
-    city = extract_city(full_address)
+    # Prefer the city parsed from the explicit City, State address line.
+    city = _clean(location.get("city", "")) or extract_city(full_address)
 
-    # Prefer the city/state parsed from the Vendor Location section, while
-    # retaining the shared extract_city() result as a fallback.
-    city = city or location.get("city", "")
+    pincode = (
+        _clean(location.get("pincode", ""))
+        or extract_pincode(full_address)
+    )
 
-    state = location.get("state", "")
+    state = _clean(location.get("state", ""))
     if not state and state_abbreviation:
         state = STATE_ABBREVIATIONS.get(state_abbreviation, "")
-    state = clean_state(state) if state else None
+    state = clean_state(state) if state else ""
 
-    # The inspector reformatter stores a full state name in this field.
-    city_state = f"{city}, {state}" if city and state else (city or None)
+    country = _clean(location.get("country", "")) or "USA"
 
     return {
-        "Address": street_address or None,
-        "City, State": city_state,
-        "State": state,
-        "Pincode": pincode or location.get("pincode") or None,
+        "address": street_address or None,
+        "city": city or None,
+        "state": state or None,
+        "pincode": pincode or None,
+        "country": country,
     }
 
 
@@ -199,6 +229,8 @@ def extract_inspection_location(email_body):
     if not is_complete:
         for decoded_address in _decode_maps_urls(section):
             fallback = _parse_address_text(decoded_address)
+
+            # Keep explicitly parsed visible fields; fill only missing values.
             for key, value in fallback.items():
                 if not fields.get(key) and value:
                     fields[key] = value
@@ -223,48 +255,89 @@ def extract_inspection_location(email_body):
         "maps_url": maps_urls[0] if maps_urls else "",
         "location_section_found": bool(section.strip()),
     })
+
     fields["extraction_status"] = (
-        "SUCCESS" if fields["street_address"] and fields["city"]
-        and fields["state_abbreviation"] else "INCOMPLETE"
+        "SUCCESS"
+        if fields["street_address"] and fields["city"]
+        and fields["state_abbreviation"]
+        else "INCOMPLETE"
     )
 
     fields["geocoding_input"] = _build_geocoding_record(fields)
     return fields
 
 
-def geocode_inspection_location(location):
-    """Geocode using the existing get_coordinates() inspector workflow."""
-    geocoding_record = location.get("geocoding_input") or _build_geocoding_record(location)
-    coordinates = get_coordinates(geocoding_record)
+def geocode_inspection_location(location, api_key=None):
+    """Geocode an extracted inspection location through Geocodio.
 
-    latitude = coordinates.get("Latitude")
-    longitude = coordinates.get("Longitude")
-    method = coordinates.get("Geocoding Method", "Not Found")
-    matched_address = coordinates.get("Matched Address", "")
+    Non-US countries are skipped by geocoding.geocode_location().
+    If no street/locality match is found, that function falls back to the
+    approximate center of the supplied US state.
+    """
+    geocoding_record = (
+        location.get("geocoding_input")
+        or _build_geocoding_record(location)
+    )
 
-    has_coordinates = pd.notna(latitude) and pd.notna(longitude)
+    result = geocode_location(
+        address=geocoding_record.get("address"),
+        city=geocoding_record.get("city"),
+        state=geocoding_record.get("state"),
+        pincode=geocoding_record.get("pincode"),
+        country=geocoding_record.get("country") or "USA",
+        api_key=api_key,
+    )
+
+    latitude = result.get("latitude")
+    longitude = result.get("longitude")
+    method = result.get("geocoding_method", "Not Found")
+    matched_address = result.get("formatted_address", "")
+
+    has_coordinates = (
+        latitude is not None
+        and longitude is not None
+        and pd.notna(latitude)
+        and pd.notna(longitude)
+    )
+
+    if method.startswith("Skipped - Non-US Country"):
+        status = "SKIPPED_NON_US"
+    else:
+        status = "SUCCESS" if has_coordinates else "NOT_FOUND"
 
     return {
-        "latitude": None if pd.isna(latitude) else latitude,
-        "longitude": None if pd.isna(longitude) else longitude,
+        "latitude": latitude,
+        "longitude": longitude,
         "geocoding_method": method,
         "matched_address": matched_address,
-        "geocoding_status": "SUCCESS" if has_coordinates else "NOT_FOUND",
+        "geocoding_accuracy_score": result.get("accuracy_score"),
+        "geocoding_accuracy_type": result.get("accuracy_type"),
+        "geocoding_source": result.get("source", ""),
+        "geocoding_query": result.get("matched_query", ""),
+        "geocoding_error": result.get("error_message", ""),
+        "geocoding_status": status,
     }
 
 
-def process_inspection_location(email_body, perform_geocoding=True):
+def process_inspection_location(email_body, perform_geocoding=True, api_key=None):
     """Extract an inspection location and optionally geocode it."""
     location = extract_inspection_location(email_body)
 
     if perform_geocoding:
-        location.update(geocode_inspection_location(location))
+        location.update(
+            geocode_inspection_location(location, api_key=api_key)
+        )
     else:
         location.update({
             "latitude": None,
             "longitude": None,
             "geocoding_method": "NOT_RUN",
             "matched_address": "",
+            "geocoding_accuracy_score": None,
+            "geocoding_accuracy_type": "",
+            "geocoding_source": "",
+            "geocoding_query": "",
+            "geocoding_error": "",
             "geocoding_status": "NOT_RUN",
         })
 
