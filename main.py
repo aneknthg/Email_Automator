@@ -1,5 +1,4 @@
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -9,85 +8,239 @@ from dotenv import load_dotenv
 from email_ingestion import fetch_email_by_message_id
 from document_extraction import extract_documents
 from inspection_location import process_inspection_location
+from shortlist_test import create_inspector_shortlist
+from email_generation import generate_email
 
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+EXTRACTION_OUTPUT_DIR = BASE_DIR / "extracted_documents"
+
+INSPECTORS_CSV = BASE_DIR / "data" / "inspectors_geocoded.csv"
+
+PROCESSED_OUTPUT_DIR = BASE_DIR / "processed_emails"
+SHORTLIST_OUTPUT_DIR = BASE_DIR / "shortlisted_inspectors"
+GENERATED_EMAIL_OUTPUT_DIR = BASE_DIR / "generated_emails"
+
+MAX_DISTANCE_MILES = 200
+MAX_TRAVEL_HOURS = 4
+
+
+# ---------------------------------------------------------------------------
+# Utility functions
+# ---------------------------------------------------------------------------
+
 def save_json(data, output_path):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
     output_path.write_text(
         json.dumps(data, indent=4, ensure_ascii=False),
         encoding="utf-8",
     )
+
     return output_path
 
 
+def get_safe_filename(value):
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", value)
+
+
+# ---------------------------------------------------------------------------
+# Main pipeline
+# ---------------------------------------------------------------------------
+
 def main():
-    message_id = os.getenv("EMAIL_MESSAGE_ID", "").strip()
+
+    # Stage 1: Get Email Message ID
+    message_id = input("Enter Email Message ID: ").strip()
+
     if not message_id:
-        raise ValueError("EMAIL_MESSAGE_ID is missing from .env")
+        raise ValueError("Email Message ID cannot be empty.")
 
-    email_output_dir = BASE_DIR / "email_data"
-    extraction_output_dir = BASE_DIR / "extracted_documents"
-    email_output_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = get_safe_filename(message_id)
 
-    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", message_id)
-    raw_json_path = email_output_dir / f"{safe_id}_raw.json"
-    processed_json_path = email_output_dir / f"{safe_id}_processed.json"
+    processed_json_path = (
+        PROCESSED_OUTPUT_DIR / f"{safe_id}_processed.json"
+    )
 
-    # Stage 1: Fetch and save the email. If this fails, stop here.
+    shortlisted_csv_path = (
+        SHORTLIST_OUTPUT_DIR / f"{safe_id}_shortlisted_inspectors.csv"
+    )
+
+    generated_email_path = (
+        GENERATED_EMAIL_OUTPUT_DIR / f"{safe_id}_generated.json"
+    )
+
+    print("\nStarting email automation pipeline...\n")
+
+    # -----------------------------------------------------------------------
+    # Stage 2: Fetch email
+    # -----------------------------------------------------------------------
+
+    print("Stage 1/6: Fetching email...")
+
     email_data = fetch_email_by_message_id(message_id)
-    save_json(email_data, raw_json_path)
-    print(f"Email data saved: {raw_json_path}")
 
-    # Stage 2: Extract attachment contents.
+    print("Email successfully fetched.")
+
+    # -----------------------------------------------------------------------
+    # Stage 3: Extract attachments
+    # -----------------------------------------------------------------------
+
+    print("\nStage 2/6: Extracting attached documents...")
+
     document_results = extract_documents(
         attachment_paths=email_data.get("attachments", []),
-        output_dir=extraction_output_dir,
+        output_dir=EXTRACTION_OUTPUT_DIR,
         enable_ocr=True,
     )
 
-    # Stage 3: Extract and geocode the inspection/vendor location.
-    # The parser reads the Vendor Location section and uses a decoded
-    # Google Maps search URL as a fallback if visible address text is incomplete.
+    email_data["extracted_documents"] = document_results
+
+    successful = sum(
+        item.get("status") == "SUCCESS"
+        for item in document_results
+    )
+
+    failed = sum(
+        item.get("status") == "FAILED"
+        for item in document_results
+    )
+
+    empty = sum(
+        item.get("status") == "EMPTY"
+        for item in document_results
+    )
+
+    print(
+        f"Documents: {len(document_results)}, "
+        f"successful: {successful}, "
+        f"empty: {empty}, "
+        f"failed: {failed}"
+    )
+
+    # -----------------------------------------------------------------------
+    # Stage 4: Extract and geocode inspection location
+    # -----------------------------------------------------------------------
+
+    print("\nStage 3/6: Extracting inspection location...")
+
     inspection_location = process_inspection_location(
         email_body=email_data.get("body", ""),
         perform_geocoding=True,
     )
 
-    # Keep both outputs in the consolidated processed email JSON.
-    email_data["extracted_documents"] = document_results
     email_data["inspection_location"] = inspection_location
 
-    save_json(email_data, processed_json_path)
-
-    successful = sum(item["status"] == "SUCCESS" for item in document_results)
-    failed = sum(item["status"] == "FAILED" for item in document_results)
-    empty = sum(item["status"] == "EMPTY" for item in document_results)
-
-    print(
-        f"\nPipeline complete. Documents: {len(document_results)}, "
-        f"successful: {successful}, empty: {empty}, failed: {failed}."
-    )
     print(
         "Inspection location: "
         f"{inspection_location.get('full_address') or 'Not extracted'}"
     )
-    print(f"Geocoding status: {inspection_location.get('geocoding_status')}")
+
+    print(
+        "Geocoding status: "
+        f"{inspection_location.get('geocoding_status')}"
+    )
+
     if inspection_location.get("latitude") is not None:
         print(
             "Coordinates: "
-            f"{inspection_location['latitude']}, {inspection_location['longitude']}"
+            f"{inspection_location['latitude']}, "
+            f"{inspection_location['longitude']}"
         )
-    print(f"Processed email JSON: {processed_json_path}")
+
+    # -----------------------------------------------------------------------
+    # Stage 5: Create inspector shortlist
+    # -----------------------------------------------------------------------
+
+    print("\nStage 4/6: Finding nearby inspectors...")
+
+    shortlisted_df = create_inspector_shortlist(
+        email_body=email_data.get("body", ""),
+        inspectors_csv=str(INSPECTORS_CSV),
+        output_csv=str(shortlisted_csv_path),
+        max_distance_miles=MAX_DISTANCE_MILES,
+        max_travel_hours=MAX_TRAVEL_HOURS,
+    )
+
+    print(f"Shortlisted inspectors: {len(shortlisted_df)}")
+
+    # -----------------------------------------------------------------------
+    # Stage 6: Save processed email JSON
+    # -----------------------------------------------------------------------
+
+    print("\nStage 5/6: Saving processed email data...")
+
+    save_json(
+        email_data,
+        processed_json_path,
+    )
+
+    # -----------------------------------------------------------------------
+    # Stage 7: Generate inspector inquiry email using Ollama
+    # -----------------------------------------------------------------------
+
+    print("\nStage 6/6: Generating inspector inquiry email...")
+
+    generated_email = generate_email(
+        processed_json_path=processed_json_path,
+        output_path=generated_email_path,
+    )
+
+    print(f"Generated subject: {generated_email['subject']}")
+    print("Generated email body successfully.")
+
+    # -----------------------------------------------------------------------
+    # Final summary
+    # -----------------------------------------------------------------------
+
+    print("\n" + "=" * 60)
+    print("PIPELINE COMPLETED SUCCESSFULLY")
+    print("=" * 60)
+
+    print(f"\nEmail Message ID: {message_id}")
+    print(f"Documents extracted: {len(document_results)}")
+    print(f"Documents successful: {successful}")
+    print(f"Documents empty: {empty}")
+    print(f"Documents failed: {failed}")
+
+    print(
+        "\nInspection location: "
+        f"{inspection_location.get('full_address') or 'Not extracted'}"
+    )
+    print(
+        "Geocoding status: "
+        f"{inspection_location.get('geocoding_status')}"
+    )
+
+    print(f"\nShortlisted inspectors: {len(shortlisted_df)}")
+
+    print("\nOutput files:")
+    print(f"Processed JSON: {processed_json_path}")
+    print(f"Shortlisted CSV: {shortlisted_csv_path}")
+    print(f"Generated email JSON: {generated_email_path}")
+
+    print("\n" + "=" * 60)
 
 
 if __name__ == "__main__":
     try:
         main()
+
+    except KeyboardInterrupt:
+        print("\nPipeline interrupted by user.")
+        sys.exit(1)
+
     except Exception as exc:
-        print(f"Pipeline failed: {type(exc).__name__}: {exc}")
+        print(
+            f"\nPipeline failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
         sys.exit(1)
